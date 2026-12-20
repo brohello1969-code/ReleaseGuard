@@ -138,3 +138,28 @@ def test_wrong_passphrase(run, pki_files, tmp_path, monkeypatch) -> None:
         "--key", "alice.key", "--cert", "alice.pem", "--chain", "inter.pem", ok=False,
     )  # fmt: skip
     assert "wrong passphrase" in result.output
+
+
+def test_encrypt_decrypt(run, tmp_path) -> None:
+    run("keygen", "--type", "x25519", "--out", "bob.enc.key")
+    run("keygen", "--type", "x25519", "--out", "eve.enc.key")
+    (tmp_path / "build.zip").write_bytes(b"private build " * 10_000)
+    run("encrypt", "build.zip", "--to", "bob.enc.key.pub.pem")
+    run("decrypt", "build.zip.enc", "--key", "bob.enc.key", "--out", "out.zip")
+    assert (tmp_path / "out.zip").read_bytes() == (tmp_path / "build.zip").read_bytes()
+
+    result = run("decrypt", "build.zip.enc", "--key", "eve.enc.key", "--out", "eve.zip", ok=False)
+    assert "not a recipient" in result.output
+    assert not (tmp_path / "eve.zip").exists()
+    assert not (tmp_path / "eve.zip.partial").exists()
+
+
+def test_decrypt_tampered_writes_nothing(run, tmp_path) -> None:
+    run("keygen", "--type", "x25519", "--out", "bob.enc.key")
+    (tmp_path / "build.zip").write_bytes(b"private build " * 10_000)
+    run("encrypt", "build.zip", "--to", "bob.enc.key.pub.pem")
+    blob = bytearray((tmp_path / "build.zip.enc").read_bytes())
+    blob[-100] ^= 0x01
+    (tmp_path / "build.zip.enc").write_bytes(bytes(blob))
+    run("decrypt", "build.zip.enc", "--key", "bob.enc.key", "--out", "out.zip", ok=False)
+    assert not (tmp_path / "out.zip").exists()
