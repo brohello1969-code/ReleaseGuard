@@ -281,3 +281,36 @@ def test_audit_log_deletion_detected(client) -> None:
         session.commit()
     report = client.get("/audit/verify", headers=auth(admin)).json()
     assert report["ok"] is False
+
+
+# --- dashboard -----------------------------------------------------------------------------
+
+
+def test_dashboard_served_with_csp(client) -> None:
+    r = client.get("/dashboard")
+    assert r.status_code == 200
+    assert "ReleaseGuard dashboard" in r.text
+    csp = r.headers["content-security-policy"]
+    assert "script-src 'self'" in csp
+    assert "unsafe-inline" not in csp
+    assert r.headers["x-frame-options"] == "DENY"
+    for asset in ("dashboard.js", "dashboard.css"):
+        assert client.get(f"/static/{asset}").status_code == 200
+    assert client.get("/", follow_redirects=False).headers["location"] == "/dashboard"
+
+
+def test_dashboard_js_never_uses_innerhtml() -> None:
+    from releaseguard.server.app import STATIC_DIR
+
+    js = (STATIC_DIR / "dashboard.js").read_text()
+    assert "innerHTML" not in js.replace("never innerHTML", "")
+    assert "textContent" in js
+
+
+def test_crl_status(client, w) -> None:
+    items = client.get("/crls/status").json()
+    assert {i["issuer"] for i in items} == {
+        w.root.subject.rfc4514_string(),
+        w.inter.subject.rfc4514_string(),
+    }
+    assert all(i["crl_number"] == 1 and i["revoked"] == 0 for i in items)
