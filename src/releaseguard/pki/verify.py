@@ -28,11 +28,15 @@ from releaseguard.pki.ca import get_role
 from releaseguard.pki.crl import revocation_reason
 from releaseguard.pki.roles import Role
 
-__all__ = ["ChainVerificationError", "VerifiedChain", "verify_chain"]
+__all__ = ["ChainVerificationError", "RevocationError", "VerifiedChain", "verify_chain"]
 
 
 class ChainVerificationError(Exception):
     """The certificate chain must not be trusted."""
+
+
+class RevocationError(ChainVerificationError):
+    """A certificate is revoked, or revocation could not be checked (no current CRL)."""
 
 
 @dataclass(frozen=True)
@@ -128,14 +132,14 @@ def _check_revocation(
         and now <= crl.next_update_utc
     ]
     if not usable:
-        raise ChainVerificationError(
+        raise RevocationError(
             f"no valid, current CRL from '{_cn(issuer)}', cannot check revocation"
         )
     newest = max(usable, key=_crl_number)
     entry = newest.get_revoked_certificate_by_serial_number(cert.serial_number)
     if entry is not None:
         reason = revocation_reason(entry).value
-        raise ChainVerificationError(f"certificate '{_cn(cert)}' has been revoked ({reason})")
+        raise RevocationError(f"certificate '{_cn(cert)}' has been revoked ({reason})")
 
 
 def verify_chain(

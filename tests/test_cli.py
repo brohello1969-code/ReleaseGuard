@@ -218,3 +218,20 @@ def test_server_add_user(run, pki_files, tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("SCS_PASSPHRASE", "wrong")
     result = run("server", "add-user", "carol", "--role", "admin", "--root", "root.pem", ok=False)
     assert "wrong passphrase" in result.output
+
+
+def test_update_from_mirror(run, pki_files, tmp_path) -> None:
+    (tmp_path / "demo-1.0.0.zip").write_bytes(b"release bits")
+    _sign_and_cosign(run, "demo-1.0.0.zip")
+    upd = ("update", "--name", "demo-app", "--root", "root.pem", "--install-dir", "app")
+    result = run(*upd, "--mirror", ".")
+    assert "INSTALLED demo-app 1.0.0" in result.output
+    assert result.output.count("PASS") == 6
+    assert "demo-app 1.0.0" in run("status", "--install-dir", "app").output
+    assert "Up to date" in run(*upd, "--mirror", ".").output
+
+    (tmp_path / "demo-1.0.0.zip").write_bytes(b"evil bits!!!")
+    (tmp_path / "app" / ".releaseguard-state.json").unlink()
+    result = CliRunner().invoke(app, [*upd, "--mirror", "."])
+    assert result.exit_code == 2
+    assert "FAIL  4. SHA-256" in result.output

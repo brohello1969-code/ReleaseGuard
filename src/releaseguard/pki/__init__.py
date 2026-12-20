@@ -15,7 +15,12 @@ from releaseguard.pki.ca import (
 from releaseguard.pki.crl import Revocation, create_crl, crl_to_pem, load_crl_pem, revocation_reason
 from releaseguard.pki.registry import CARegistry, registry_path, rotate_certificate
 from releaseguard.pki.roles import Role
-from releaseguard.pki.verify import ChainVerificationError, VerifiedChain, verify_chain
+from releaseguard.pki.verify import (
+    ChainVerificationError,
+    RevocationError,
+    VerifiedChain,
+    verify_chain,
+)
 
 __all__ = [
     "CARegistry",
@@ -24,6 +29,7 @@ __all__ = [
     "revocation_reason",
     "rotate_certificate",
     "ChainVerificationError",
+    "RevocationError",
     "Role",
     "VerifiedChain",
     "certificate_to_pem",
