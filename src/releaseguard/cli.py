@@ -444,6 +444,54 @@ def decrypt(
     typer.echo(f"Decrypted {file} to {out}")
 
 
+# --- updater client --------------------------------------------------------------
+
+
+@app.command()
+@_friendly_errors
+def update(
+    name: Annotated[str, typer.Option(help="App name to update.")],
+    root: RootOpt,
+    install_dir: Annotated[Path, typer.Option(help="Where the app is installed.")],
+    server: Annotated[str | None, typer.Option(help="Update server URL.")] = None,
+    mirror: Annotated[Path | None, typer.Option(help="Or: a folder with releases.")] = None,
+) -> None:
+    """Check for an update; install it only if all six checks pass."""
+    from releaseguard.client import DirectorySource, HttpSource, Status, Updater
+
+    if (server is None) == (mirror is None):
+        raise ValueError("give exactly one of --server or --mirror")
+    source = HttpSource(server) if server else DirectorySource(mirror)  # type: ignore[arg-type]
+    result = Updater(name, _load_cert(root), install_dir).update(source)
+    for check in result.passed:
+        typer.secho(f"  PASS  {check.label}", fg=typer.colors.GREEN)
+    if result.status is Status.REJECTED:
+        label = result.failed_check.label if result.failed_check else "fetch"
+        typer.secho(f"  FAIL  {label}: {result.reason}", fg=typer.colors.RED, err=True)
+        typer.secho("REJECTED: nothing was installed", fg=typer.colors.RED, err=True)
+        raise typer.Exit(2)
+    if result.status is Status.UP_TO_DATE:
+        typer.echo(f"Up to date: {name} {result.version}")
+    else:
+        typer.secho(
+            f"INSTALLED {name} {result.version} "
+            f"(published by {result.publisher}, approved by {result.approver})",
+            fg=typer.colors.GREEN,
+        )
+
+
+@app.command()
+def status(install_dir: Annotated[Path, typer.Option(help="Where the app is installed.")]) -> None:
+    """Show what is installed."""
+    from releaseguard.client import InstallState
+
+    state = InstallState.load(install_dir)
+    if state.version is None:
+        typer.echo("Nothing installed yet.")
+    else:
+        typer.echo(f"{state.name} {state.version} ({state.artifact}, sha256 {state.sha256})")
+
+
 # --- server ----------------------------------------------------------------------
 
 DataDirOpt = Annotated[Path, typer.Option(help="Server data folder.")]
