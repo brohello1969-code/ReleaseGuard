@@ -21,6 +21,9 @@ htmlcov/
 .env
 keys/
 data/
+server-data/
+*.crl
+*.db.json
 
 # Editors / OS
 .vscode/

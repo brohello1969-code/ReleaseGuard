@@ -38,7 +38,8 @@ app.add_typer(ca_app, name="ca")
 server_app = typer.Typer(help="Run and manage the update server.")
 app.add_typer(server_app, name="server")
 
-PASSPHRASE_ENV = "SCS_PASSPHRASE"  # noqa: S105 - env var name, not a secret
+# Name of an environment variable, not a secret.
+PASSPHRASE_ENV = "SCS_PASSPHRASE"  # noqa: S105  # nosec B105
 
 _EXPECTED_ERRORS = (
     hybrid.DecryptionError,
@@ -267,8 +268,7 @@ def ca_revoke(
     """Revoke a certificate (e.g. a compromised key) and publish the new CRL."""
     if (cert is None) == (serial is None):
         raise ValueError("give exactly one of --cert or --serial")
-    target = _load_cert(cert).serial_number if cert else serial
-    assert target is not None  # noqa: S101 - checked above
+    target = _load_cert(cert).serial_number if cert is not None else int(serial or 0)
     try:
         flag = x509.ReasonFlags(reason)
     except ValueError as exc:
