@@ -492,6 +492,39 @@ def status(install_dir: Annotated[Path, typer.Option(help="Where the app is inst
         typer.echo(f"{state.name} {state.version} ({state.artifact}, sha256 {state.sha256})")
 
 
+# --- demo ------------------------------------------------------------------------
+
+
+@app.command()
+def demo(
+    workdir: Annotated[Path | None, typer.Option(help="Scratch folder (default: temp).")] = None,
+) -> None:
+    """Run the attack demo: Alice, Bob, the CA and Mallory."""
+    import tempfile
+
+    from releaseguard.demo import run_demo
+
+    colors = {"green": typer.colors.GREEN, "red": typer.colors.RED, "cyan": typer.colors.CYAN}
+
+    def echo(text: str, color: str | None = None) -> None:
+        typer.secho(text, fg=colors.get(color or ""))
+
+    folder = workdir or Path(tempfile.mkdtemp(prefix="releaseguard-demo-"))
+    results = run_demo(folder, echo)
+    blocked = sum(1 for r in results if r.ok and r.result.status.value == "rejected")
+    typer.echo("")
+    if all(r.ok for r in results):
+        typer.secho(
+            f"All {len(results)} scenarios behaved as designed: {blocked} attacks blocked.",
+            fg=typer.colors.GREEN,
+            bold=True,
+        )
+    else:
+        bad = ", ".join(r.title for r in results if not r.ok)
+        typer.secho(f"UNEXPECTED: {bad}", fg=typer.colors.RED, bold=True)
+        raise typer.Exit(1)
+
+
 # --- server ----------------------------------------------------------------------
 
 DataDirOpt = Annotated[Path, typer.Option(help="Server data folder.")]
