@@ -31,6 +31,7 @@ from enum import Enum
 from pathlib import Path
 
 from cryptography import x509
+from cryptography.exceptions import InvalidSignature
 
 from releaseguard import pki
 from releaseguard.client.sources import Offer, Source, SourceError
@@ -137,8 +138,19 @@ class Updater:
         return crls
 
     def _authentic_crls(self, offer: Offer, crls) -> dict[str, int]:
-        """CRL numbers of the CRLs signed by the Root or a (verified) Intermediate."""
-        cas = [self.trusted_root] + [c for e in offer.signatures.entries for c in e.chain]
+        """CRL numbers of CRLs signed by the pinned Root or an Intermediate it issued.
+
+        Safe to remember even when the update is rejected, because these CRLs are
+        authentic no matter what else the source sent.
+        """
+        cas = [self.trusted_root]
+        for entry in offer.signatures.entries:
+            for cert in entry.chain:
+                try:
+                    cert.verify_directly_issued_by(self.trusted_root)
+                except (ValueError, TypeError, InvalidSignature):
+                    continue
+                cas.append(cert)
         numbers: dict[str, int] = {}
         for crl in crls:
             for ca in cas:
@@ -217,9 +229,12 @@ class Updater:
             except SourceError as exc:
                 raise _Rejected(None, str(exc)) from exc
 
-            self._check_chains(offer, crls, now)
             crl_numbers = self._authentic_crls(offer, crls)
             self._check_crl_rollback(crl_numbers, state)
+            for issuer, n in crl_numbers.items():
+                state.crl_numbers[issuer] = max(n, state.crl_numbers.get(issuer, n))
+            state.save(self.install_dir)  # remember the newest authentic CRLs right away
+            self._check_chains(offer, crls, now)
             passed += [Check.CHAIN, Check.REVOCATION]
             try:
                 signers = verify_signatures(
@@ -235,10 +250,7 @@ class Updater:
 
             publisher = signers[pki.Role.PUBLISHER].common_name
             approver = signers[pki.Role.APPROVER].common_name
-            for issuer, n in crl_numbers.items():
-                state.crl_numbers[issuer] = max(n, state.crl_numbers.get(issuer, n))
             if not needed:
-                state.save(self.install_dir)
                 return UpdateResult(
                     Status.UP_TO_DATE, "already installed", offer.manifest.version,
                     passed=passed, publisher=publisher, approver=approver,
