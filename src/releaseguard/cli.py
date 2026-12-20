@@ -1,21 +1,309 @@
-"""Command-line interface (``scs``) for ReleaseGuard."""
+"""Command-line interface (``scs``) for ReleaseGuard.
+
+Passphrases are asked for interactively. For scripts and tests they can instead
+come from the ``SCS_PASSPHRASE`` environment variable.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import os
+from collections.abc import Callable
+from functools import wraps
+from pathlib import Path
+from typing import Annotated, Any
 
 import typer
+from cryptography import x509
 
-from releaseguard import __version__
+from releaseguard import __version__, keystore, pki
+from releaseguard.crypto import keys
+from releaseguard.release import (
+    Manifest,
+    ManifestError,
+    ReleaseVerificationError,
+    SignatureBundle,
+    check_artifact,
+    create_manifest,
+    sign_manifest,
+    verify_release,
+    verify_signatures,
+)
 
-app = typer.Typer(help="ReleaseGuard: signed software updates backed by a PKI.")
+app = typer.Typer(
+    help="ReleaseGuard: signed software updates backed by a PKI.", no_args_is_help=True
+)
+ca_app = typer.Typer(help="Certificate authority commands (Root and Intermediate CA).")
+app.add_typer(ca_app, name="ca")
+
+PASSPHRASE_ENV = "SCS_PASSPHRASE"  # noqa: S105 - env var name, not a secret
+
+_EXPECTED_ERRORS = (
+    keystore.KeystoreError,
+    pki.ChainVerificationError,
+    ManifestError,
+    ReleaseVerificationError,
+    ValueError,
+    TypeError,
+    OSError,
+)
 
 
-@app.callback()
-def main() -> None:
-    """ReleaseGuard command-line tools."""
+def _friendly_errors(func: Callable[..., Any]) -> Callable[..., Any]:
+    """Turn expected failures into one ``ERROR:`` line and exit code 1."""
+
+    @wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return func(*args, **kwargs)
+        except _EXPECTED_ERRORS as exc:
+            typer.secho(f"ERROR: {exc}", err=True, fg=typer.colors.RED)
+            raise typer.Exit(1) from exc
+
+    return wrapper
+
+
+# --- small helpers ---------------------------------------------------------------
+
+
+def _passphrase(label: str, confirm: bool = False) -> str:
+    env = os.environ.get(PASSPHRASE_ENV)
+    if env:
+        return env
+    return typer.prompt(f"Passphrase for {label}", hide_input=True, confirmation_prompt=confirm)
+
+
+def _load_signing_key(path: Path) -> keys.Ed25519PrivateKey:
+    key = keystore.load_private_key(path, _passphrase(str(path)))
+    if not isinstance(key, keys.Ed25519PrivateKey):
+        raise ValueError(f"{path} is not an Ed25519 signing key")
+    return key
+
+
+def _load_cert(path: Path) -> x509.Certificate:
+    return pki.load_certificate_pem(path.read_bytes())
+
+
+def _load_crls(paths: list[Path]) -> list[x509.CertificateRevocationList]:
+    return [pki.load_crl_pem(p.read_bytes()) for p in paths]
+
+
+def _write_new(path: Path, data: bytes) -> None:
+    """Write a file, refusing to overwrite one that exists."""
+    with path.open("xb") as f:
+        f.write(data)
+
+
+def manifest_path(artifact: Path) -> Path:
+    return artifact.with_name(artifact.name + ".manifest.json")
+
+
+def signatures_path(artifact: Path) -> Path:
+    return artifact.with_name(artifact.name + ".sigs.json")
+
+
+# Reusable option types
+KeyOpt = Annotated[Path, typer.Option(help="Encrypted private key file (keystore).")]
+CertOpt = Annotated[Path, typer.Option(help="Certificate (PEM).")]
+OutOpt = Annotated[Path, typer.Option(help="Output file.")]
+ChainOpt = Annotated[Path, typer.Option(help="Intermediate CA certificate (PEM).")]
+RootOpt = Annotated[Path, typer.Option(help="Pinned Root CA certificate (PEM).")]
+CrlOpt = Annotated[list[Path], typer.Option(help="CRL file (PEM). Give one per CA.")]
+
+
+# --- general ---------------------------------------------------------------------
 
 
 @app.command()
 def version() -> None:
     """Print the ReleaseGuard version."""
     typer.echo(__version__)
+
+
+@app.command()
+@_friendly_errors
+def keygen(
+    out: OutOpt,
+    kind: Annotated[str, typer.Option("--type", help="ed25519 (signing) or x25519.")] = "ed25519",
+) -> None:
+    """Create a key pair: OUT is the encrypted private key, OUT.pub.pem the public key."""
+    if kind == keys.KEY_TYPE_ED25519:
+        private: keys.PrivateKey = keys.generate_signing_key()
+    elif kind == keys.KEY_TYPE_X25519:
+        private = keys.generate_encryption_key()
+    else:
+        raise ValueError("--type must be ed25519 or x25519")
+    pub_path = out.with_name(out.name + ".pub.pem")
+    if pub_path.exists():
+        raise ValueError(f"{pub_path} already exists")
+    keystore.save_private_key(out, private, _passphrase(str(out), confirm=True))
+    _write_new(pub_path, keys.public_key_to_pem(private.public_key()))
+    typer.echo(f"Wrote {out} (encrypted private key) and {pub_path}")
+
+
+# --- CA --------------------------------------------------------------------------
+
+
+@ca_app.command("init-root")
+@_friendly_errors
+def ca_init_root(
+    key: KeyOpt,
+    out: OutOpt,
+    name: Annotated[str, typer.Option(help="Common name.")] = "ReleaseGuard Root CA",
+) -> None:
+    """Create the self-signed Root CA certificate."""
+    cert = pki.create_root_ca(_load_signing_key(key), common_name=name)
+    _write_new(out, pki.certificate_to_pem(cert))
+    typer.echo(f"Wrote Root CA certificate {out} (serial {cert.serial_number})")
+
+
+def _load_public_signing_key(path: Path) -> keys.Ed25519PublicKey:
+    pub = keys.load_public_key_pem(path.read_bytes())
+    if not isinstance(pub, keys.Ed25519PublicKey):
+        raise ValueError(f"{path} is not an Ed25519 public key")
+    return pub
+
+
+@ca_app.command("init-intermediate")
+@_friendly_errors
+def ca_init_intermediate(
+    root_key: KeyOpt,
+    root_cert: CertOpt,
+    pubkey: Annotated[Path, typer.Option(help="Intermediate CA public key (PEM).")],
+    out: OutOpt,
+    name: Annotated[str, typer.Option(help="Common name.")] = "ReleaseGuard Intermediate CA",
+) -> None:
+    """Have the Root CA sign the Intermediate CA certificate."""
+    cert = pki.create_intermediate_ca(
+        _load_signing_key(root_key),
+        _load_cert(root_cert),
+        _load_public_signing_key(pubkey),
+        common_name=name,
+    )
+    _write_new(out, pki.certificate_to_pem(cert))
+    typer.echo(f"Wrote Intermediate CA certificate {out} (serial {cert.serial_number})")
+
+
+@ca_app.command("issue")
+@_friendly_errors
+def ca_issue(
+    ca_key: KeyOpt,
+    ca_cert: CertOpt,
+    pubkey: Annotated[Path, typer.Option(help="The person's public key (PEM).")],
+    name: Annotated[str, typer.Option(help="The person's name, e.g. Alice.")],
+    role: Annotated[pki.Role, typer.Option(help="publisher or approver.")],
+    out: OutOpt,
+    days: Annotated[int, typer.Option(help="Validity in days.")] = 365,
+) -> None:
+    """Issue a publisher or approver certificate."""
+    cert = pki.issue_certificate(
+        _load_signing_key(ca_key),
+        _load_cert(ca_cert),
+        _load_public_signing_key(pubkey),
+        name,
+        role,
+        validity=dt.timedelta(days=days),
+    )
+    _write_new(out, pki.certificate_to_pem(cert))
+    typer.echo(f"Wrote {role.value} certificate for {name}: {out} (serial {cert.serial_number})")
+
+
+@ca_app.command("crl")
+@_friendly_errors
+def ca_crl(
+    ca_key: KeyOpt,
+    ca_cert: CertOpt,
+    out: Annotated[Path, typer.Option(help="Output CRL file (overwritten).")],
+    revoke: Annotated[
+        list[int] | None, typer.Option(help="Serial number to revoke (repeatable).")
+    ] = None,
+    number: Annotated[int, typer.Option(help="CRL number; must increase.")] = 1,
+    days: Annotated[int, typer.Option(help="Days until the CRL goes stale.")] = 7,
+) -> None:
+    """Publish a signed CRL for a CA."""
+    crl = pki.create_crl(
+        _load_signing_key(ca_key),
+        _load_cert(ca_cert),
+        revoke or [],
+        crl_number=number,
+        validity=dt.timedelta(days=days),
+    )
+    out.write_bytes(pki.crl_to_pem(crl))
+    typer.echo(f"Wrote CRL {out} ({len(revoke or [])} revoked, number {number})")
+
+
+# --- releases --------------------------------------------------------------------
+
+
+@app.command()
+@_friendly_errors
+def sign(
+    artifact: Annotated[Path, typer.Argument(help="The release file, e.g. app.zip.")],
+    name: Annotated[str, typer.Option(help="Product name.")],
+    version: Annotated[str, typer.Option("--version", help="Release version, e.g. 1.2.0.")],
+    key: KeyOpt,
+    cert: CertOpt,
+    chain: ChainOpt,
+    days: Annotated[int, typer.Option(help="Days until the manifest expires.")] = 30,
+) -> None:
+    """Publisher step: hash the artifact, write its manifest and sign it."""
+    manifest = create_manifest(artifact, name, version, validity=dt.timedelta(days=days))
+    entry = sign_manifest(
+        manifest, _load_signing_key(key), _load_cert(cert), pki.Role.PUBLISHER, [_load_cert(chain)]
+    )
+    bundle = SignatureBundle()
+    bundle.add(entry)
+    _write_new(manifest_path(artifact), manifest.to_json())
+    _write_new(signatures_path(artifact), bundle.to_json())
+    typer.echo(f"Signed {artifact.name} {version} (sha256 {manifest.sha256})")
+    typer.echo(f"Wrote {manifest_path(artifact)} and {signatures_path(artifact)}")
+
+
+@app.command()
+@_friendly_errors
+def cosign(
+    artifact: Annotated[Path, typer.Argument(help="The release file, e.g. app.zip.")],
+    key: KeyOpt,
+    cert: CertOpt,
+    chain: ChainOpt,
+    root: RootOpt,
+    crl: CrlOpt,
+) -> None:
+    """Approver step: check the artifact and the publisher's signature, then add yours."""
+    manifest = Manifest.from_json(manifest_path(artifact).read_bytes())
+    check_artifact(manifest, artifact)
+    bundle = SignatureBundle.from_json(signatures_path(artifact).read_bytes())
+    signers = verify_signatures(
+        manifest, bundle, _load_cert(root), _load_crls(crl), required_roles=[pki.Role.PUBLISHER]
+    )
+    entry = sign_manifest(
+        manifest, _load_signing_key(key), _load_cert(cert), pki.Role.APPROVER, [_load_cert(chain)]
+    )
+    bundle.add(entry)
+    verify_signatures(manifest, bundle, _load_cert(root), _load_crls(crl))  # two-person rule
+    signatures_path(artifact).write_bytes(bundle.to_json())
+    publisher = signers[pki.Role.PUBLISHER].common_name
+    typer.echo(f"Cosigned {artifact.name} {manifest.version} (published by {publisher})")
+
+
+@app.command()
+@_friendly_errors
+def verify(
+    artifact: Annotated[Path, typer.Argument(help="The release file, e.g. app.zip.")],
+    root: RootOpt,
+    crl: CrlOpt,
+) -> None:
+    """Check a release: both signatures, certificates, CRLs, expiry and SHA-256."""
+    manifest = Manifest.from_json(manifest_path(artifact).read_bytes())
+    bundle = SignatureBundle.from_json(signatures_path(artifact).read_bytes())
+    result = verify_release(manifest, bundle, _load_cert(root), _load_crls(crl))
+    check_artifact(manifest, artifact)
+    pub = result.signers[pki.Role.PUBLISHER].common_name
+    appr = result.signers[pki.Role.APPROVER].common_name
+    typer.secho(
+        f"OK: {manifest.name} {manifest.version}, published by {pub}, approved by {appr}",
+        fg=typer.colors.GREEN,
+    )
 
 
 if __name__ == "__main__":
