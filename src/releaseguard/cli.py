@@ -17,7 +17,7 @@ import typer
 from cryptography import x509
 
 from releaseguard import __version__, keystore, pki
-from releaseguard.crypto import keys
+from releaseguard.crypto import hybrid, keys
 from releaseguard.release import (
     Manifest,
     ManifestError,
@@ -39,6 +39,7 @@ app.add_typer(ca_app, name="ca")
 PASSPHRASE_ENV = "SCS_PASSPHRASE"  # noqa: S105 - env var name, not a secret
 
 _EXPECTED_ERRORS = (
+    hybrid.DecryptionError,
     keystore.KeystoreError,
     pki.ChainVerificationError,
     ManifestError,
@@ -304,6 +305,52 @@ def verify(
         f"OK: {manifest.name} {manifest.version}, published by {pub}, approved by {appr}",
         fg=typer.colors.GREEN,
     )
+
+
+# --- encryption ------------------------------------------------------------------
+
+
+@app.command()
+@_friendly_errors
+def encrypt(
+    file: Annotated[Path, typer.Argument(help="File to encrypt.")],
+    to: Annotated[list[Path], typer.Option(help="Recipient X25519 public key (PEM). Repeatable.")],
+    out: Annotated[Path | None, typer.Option(help="Output file (default FILE.enc).")] = None,
+) -> None:
+    """Encrypt a private build for one or more recipients."""
+    recipients = []
+    for path in to:
+        pub = keys.load_public_key_pem(path.read_bytes())
+        if not isinstance(pub, keys.X25519PublicKey):
+            raise ValueError(f"{path} is not an X25519 encryption key")
+        recipients.append(pub)
+    out = out or file.with_name(file.name + ".enc")
+    with file.open("rb") as src, out.open("xb") as dst:
+        hybrid.encrypt_stream(src, dst, recipients)
+    typer.echo(f"Encrypted {file} for {len(recipients)} recipient(s): {out}")
+
+
+@app.command()
+@_friendly_errors
+def decrypt(
+    file: Annotated[Path, typer.Argument(help="Encrypted file.")],
+    key: Annotated[Path, typer.Option(help="Your encrypted X25519 private key (keystore).")],
+    out: OutOpt,
+) -> None:
+    """Decrypt a private build. Nothing is written unless the whole file checks out."""
+    private = keystore.load_private_key(key, _passphrase(str(key)))
+    if not isinstance(private, keys.X25519PrivateKey):
+        raise ValueError(f"{key} is not an X25519 encryption key")
+    if out.exists():
+        raise ValueError(f"{out} already exists")
+    tmp = out.with_name(out.name + ".partial")
+    try:
+        with file.open("rb") as src, tmp.open("xb") as dst:
+            hybrid.decrypt_stream(src, dst, private)
+        tmp.replace(out)
+    finally:
+        tmp.unlink(missing_ok=True)
+    typer.echo(f"Decrypted {file} to {out}")
 
 
 if __name__ == "__main__":
