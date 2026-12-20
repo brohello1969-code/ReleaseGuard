@@ -204,3 +204,17 @@ def test_revoke_needs_one_target(run, pki_files) -> None:
         ok=False,
     )  # fmt: skip
     assert "exactly one" in result.output
+
+
+def test_server_add_user(run, pki_files, tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("SCS_USER_PASSWORD", "a long password")
+    run("server", "add-user", "alice", "--role", "publisher", "--root", "root.pem")
+    assert (tmp_path / "server-data" / "audit.key").exists()
+    assert len((tmp_path / "server-data" / "jwt.secret").read_bytes()) == 32
+    # Second run reloads the encrypted audit key.
+    run("server", "add-user", "bob", "--role", "approver", "--root", "root.pem")
+    result = run("server", "add-user", "bob", "--role", "approver", "--root", "root.pem", ok=False)
+    assert "already exists" in result.output
+    monkeypatch.setenv("SCS_PASSPHRASE", "wrong")
+    result = run("server", "add-user", "carol", "--role", "admin", "--root", "root.pem", ok=False)
+    assert "wrong passphrase" in result.output

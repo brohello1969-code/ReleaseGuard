@@ -35,6 +35,8 @@ app = typer.Typer(
 )
 ca_app = typer.Typer(help="Certificate authority commands (Root and Intermediate CA).")
 app.add_typer(ca_app, name="ca")
+server_app = typer.Typer(help="Run and manage the update server.")
+app.add_typer(server_app, name="server")
 
 PASSPHRASE_ENV = "SCS_PASSPHRASE"  # noqa: S105 - env var name, not a secret
 
@@ -440,6 +442,52 @@ def decrypt(
     finally:
         tmp.unlink(missing_ok=True)
     typer.echo(f"Decrypted {file} to {out}")
+
+
+# --- server ----------------------------------------------------------------------
+
+DataDirOpt = Annotated[Path, typer.Option(help="Server data folder.")]
+
+
+def _server_settings(data_dir: Path, root: Path):
+    from releaseguard.server.setup import open_settings
+
+    return open_settings(data_dir, root, _passphrase(f"server audit key in {data_dir}"))
+
+
+@server_app.command("add-user")
+@_friendly_errors
+def server_add_user(
+    username: Annotated[str, typer.Argument()],
+    role: Annotated[str, typer.Option(help="admin, publisher or approver.")],
+    root: RootOpt,
+    data_dir: DataDirOpt = Path("server-data"),
+) -> None:
+    """Create a login for the server. The password is asked for (or SCS_USER_PASSWORD)."""
+    from releaseguard.server.app import create_user
+
+    settings = _server_settings(data_dir, root)
+    password = os.environ.get("SCS_USER_PASSWORD") or typer.prompt(
+        f"Password for {username}", hide_input=True, confirmation_prompt=True
+    )
+    create_user(settings, username, password, role)
+    typer.echo(f"Created {role} user {username}")
+
+
+@server_app.command("run")
+@_friendly_errors
+def server_run(
+    root: RootOpt,
+    data_dir: DataDirOpt = Path("server-data"),
+    host: Annotated[str, typer.Option(help="Address to listen on.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option(help="Port.")] = 8000,
+) -> None:
+    """Start the update server (API docs at /docs)."""
+    import uvicorn
+
+    from releaseguard.server.app import create_app
+
+    uvicorn.run(create_app(_server_settings(data_dir, root)), host=host, port=port)
 
 
 if __name__ == "__main__":
