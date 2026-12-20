@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ReleaseGuard dashboard</title>
+  <link rel="stylesheet" href="/static/dashboard.css">
+  <script src="/static/dashboard.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>ReleaseGuard</h1>
+    <nav>
+      <button data-tab="releases" class="active">Releases</button>
+      <button data-tab="crls">Revocation</button>
+      <button data-tab="publish">Publish</button>
+      <button data-tab="audit">Audit log</button>
+    </nav>
+    <div id="session">
+      <span id="who">Not signed in</span>
+      <button id="logout" hidden>Sign out</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="login-box" class="card" hidden>
+      <h2>Sign in</h2>
+      <form id="login-form">
+        <label>Username <input name="username" autocomplete="username" required></label>
+        <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+        <button type="submit">Sign in</button>
+        <p class="error" id="login-error"></p>
+      </form>
+    </section>
+
+    <section id="tab-releases" class="tab">
+      <h2>Published releases</h2>
+      <p class="hint">Every release here passed the publish gate: a valid publisher and approver
+        signature chaining to the pinned Root, no revoked certificates, matching SHA-256, newer version.</p>
+      <table>
+        <thead><tr><th>App</th><th>Version</th><th>Publisher</th><th>Approver</th><th>SHA-256</th><th>Published</th><th></th></tr></thead>
+        <tbody id="releases-body"></tbody>
+      </table>
+    </section>
+
+    <section id="tab-crls" class="tab" hidden>
+      <h2>Certificate revocation lists</h2>
+      <p class="hint">Clients refuse updates when a CRL is missing or stale, so these must be republished before they expire.</p>
+      <table>
+        <thead><tr><th>CA</th><th>CRL number</th><th>Revoked</th><th>Next update</th><th>Status</th></tr></thead>
+        <tbody id="crls-body"></tbody>
+      </table>
+    </section>
+
+    <section id="tab-publish" class="tab" hidden>
+      <h2>Publish a release</h2>
+      <p class="hint">Upload the file with the manifest from <code>scs sign</code> and the signatures after
+        <code>scs cosign</code>. The server re-checks everything and tells you exactly why it refuses.</p>
+      <form id="publish-form" class="card">
+        <label>Artifact <input type="file" name="artifact" required></label>
+        <label>Manifest (.manifest.json) <input type="file" name="manifest" required></label>
+        <label>Signatures (.sigs.json) <input type="file" name="signatures" required></label>
+        <button type="submit">Upload through the publish gate</button>
+        <p id="publish-result"></p>
+      </form>
+    </section>
+
+    <section id="tab-audit" class="tab" hidden>
+      <h2>Audit log</h2>
+      <p id="audit-status" class="badge">Not checked</p>
+      <table>
+        <thead><tr><th>#</th><th>Time (UTC)</th><th>Actor</th><th>Action</th><th>Details</th><th>Entry hash</th></tr></thead>
+        <tbody id="audit-body"></tbody>
+      </table>
+    </section>
+  </main>
+</body>
+</html>

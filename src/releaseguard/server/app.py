@@ -21,16 +21,18 @@ a bad release.
 
 import json
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, status
-from fastapi.responses import FileResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from releaseguard import __version__
+from releaseguard import __version__, pki
 from releaseguard.server import audit, auth, gate
 from releaseguard.server.config import Settings
 from releaseguard.server.db import (
@@ -40,6 +42,12 @@ from releaseguard.server.db import (
     User,
     make_engine,
     make_sessionmaker,
+)
+
+STATIC_DIR = Path(__file__).parent / "static"
+DASHBOARD_CSP = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+    "img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 )
 
 
@@ -93,6 +101,17 @@ def create_app(settings: Settings) -> FastAPI:
     )
     app.state.settings = settings
     app.state.sessions = sessions
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if request.url.path == "/dashboard" or request.url.path.startswith("/static/"):
+            response.headers["Content-Security-Policy"] = DASHBOARD_CSP
+            response.headers["X-Frame-Options"] = "DENY"
+        return response
 
     def get_session() -> Iterator[Session]:
         with sessions() as session:
@@ -147,6 +166,16 @@ def create_app(settings: Settings) -> FastAPI:
         return TokenResponse(
             access_token=token, expires_in=int(settings.token_lifetime.total_seconds())
         )
+
+    # --- dashboard ----------------------------------------------------------------------
+
+    @app.get("/", include_in_schema=False)
+    def root() -> RedirectResponse:
+        return RedirectResponse("/dashboard")
+
+    @app.get("/dashboard", include_in_schema=False)
+    def dashboard() -> FileResponse:
+        return FileResponse(STATIC_DIR / "dashboard.html", media_type="text/html")
 
     # --- public read API ------------------------------------------------------------
 
@@ -208,6 +237,23 @@ def create_app(settings: Settings) -> FastAPI:
     def get_crls(session: SessionDep) -> str:
         rows = session.scalars(select(StoredCRL).order_by(StoredCRL.issuer))
         return "".join(row.pem.decode("ascii") for row in rows)
+
+    @app.get("/crls/status", tags=["public"])
+    def crl_status(session: SessionDep) -> list[dict[str, Any]]:
+        out = []
+        for row in session.scalars(select(StoredCRL).order_by(StoredCRL.issuer)):
+            crl = pki.load_crl_pem(row.pem)
+            out.append(
+                {
+                    "issuer": row.issuer,
+                    "crl_number": row.crl_number,
+                    "revoked": len(list(crl)),
+                    "this_update": crl.last_update_utc.isoformat(),
+                    "next_update": crl.next_update_utc.isoformat() if crl.next_update_utc else None,
+                    "updated_at": row.updated_at.isoformat(timespec="seconds"),
+                }
+            )
+        return out
 
     # --- publishing -------------------------------------------------------------------
 
