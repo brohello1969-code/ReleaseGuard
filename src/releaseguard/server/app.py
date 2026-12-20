@@ -153,11 +153,12 @@ def create_app(settings: Settings) -> FastAPI:
     @app.post("/auth/login", response_model=TokenResponse, tags=["auth"])
     def login(body: LoginRequest, request: Request, session: SessionDep) -> TokenResponse:
         user = session.scalars(select(User).where(User.username == body.username)).first()
-        if not auth.check_password(user.password_hash if user else None, body.password):
+        if user is None or not auth.check_password(user.password_hash, body.password):
+            if user is None:
+                auth.check_password(None, body.password)  # same work, so timing doesn't leak
             log(session, body.username[:64], "login_failed", ip=client_ip(request))
             session.commit()
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "wrong username or password")
-        assert user is not None  # noqa: S101 - check_password returned True
         token = auth.make_token(
             settings.jwt_secret, user.username, user.role, settings.now(), settings.token_lifetime
         )
