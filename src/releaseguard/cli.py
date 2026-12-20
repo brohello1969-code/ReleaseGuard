@@ -155,6 +155,7 @@ def ca_init_root(
     """Create the self-signed Root CA certificate."""
     cert = pki.create_root_ca(_load_signing_key(key), common_name=name)
     _write_new(out, pki.certificate_to_pem(cert))
+    pki.CARegistry().save(pki.registry_path(out))
     typer.echo(f"Wrote Root CA certificate {out} (serial {cert.serial_number})")
 
 
@@ -163,6 +164,12 @@ def _load_public_signing_key(path: Path) -> keys.Ed25519PublicKey:
     if not isinstance(pub, keys.Ed25519PublicKey):
         raise ValueError(f"{path} is not an Ed25519 public key")
     return pub
+
+
+def _record(ca_cert_path: Path, cert: x509.Certificate) -> None:
+    registry = pki.CARegistry.load(pki.registry_path(ca_cert_path))
+    registry.record(cert)
+    registry.save(pki.registry_path(ca_cert_path))
 
 
 @ca_app.command("init-intermediate")
@@ -182,6 +189,8 @@ def ca_init_intermediate(
         common_name=name,
     )
     _write_new(out, pki.certificate_to_pem(cert))
+    _record(root_cert, cert)
+    pki.CARegistry().save(pki.registry_path(out))
     typer.echo(f"Wrote Intermediate CA certificate {out} (serial {cert.serial_number})")
 
 
@@ -206,7 +215,24 @@ def ca_issue(
         validity=dt.timedelta(days=days),
     )
     _write_new(out, pki.certificate_to_pem(cert))
+    _record(ca_cert, cert)
     typer.echo(f"Wrote {role.value} certificate for {name}: {out} (serial {cert.serial_number})")
+
+
+DaysCrlOpt = Annotated[int, typer.Option(help="Days until the CRL goes stale.")]
+REASON_CHOICES = ", ".join(r.value for r in x509.ReasonFlags if r.value != "removeFromCRL")
+
+
+def _publish_crl(
+    registry: pki.CARegistry, ca_key: Path, ca_cert: Path, out: Path, days: int
+) -> x509.CertificateRevocationList:
+    crl = registry.make_crl(
+        _load_signing_key(ca_key), _load_cert(ca_cert), validity=dt.timedelta(days=days)
+    )
+    out.write_bytes(pki.crl_to_pem(crl))
+    registry.save(pki.registry_path(ca_cert))
+    typer.echo(f"Wrote CRL {out} (number {registry.crl_number}, {len(registry.revoked)} revoked)")
+    return crl
 
 
 @ca_app.command("crl")
@@ -215,22 +241,85 @@ def ca_crl(
     ca_key: KeyOpt,
     ca_cert: CertOpt,
     out: Annotated[Path, typer.Option(help="Output CRL file (overwritten).")],
-    revoke: Annotated[
-        list[int] | None, typer.Option(help="Serial number to revoke (repeatable).")
-    ] = None,
-    number: Annotated[int, typer.Option(help="CRL number; must increase.")] = 1,
-    days: Annotated[int, typer.Option(help="Days until the CRL goes stale.")] = 7,
+    days: DaysCrlOpt = 7,
 ) -> None:
-    """Publish a signed CRL for a CA."""
-    crl = pki.create_crl(
+    """Publish a fresh signed CRL with every revocation so far.
+
+    Run it again before the old CRL goes stale, or clients will refuse to update.
+    """
+    registry = pki.CARegistry.load(pki.registry_path(ca_cert))
+    _publish_crl(registry, ca_key, ca_cert, out, days)
+
+
+@ca_app.command("revoke")
+@_friendly_errors
+def ca_revoke(
+    ca_key: KeyOpt,
+    ca_cert: CertOpt,
+    out: Annotated[Path, typer.Option(help="Where to write the new CRL.")],
+    cert: Annotated[Path | None, typer.Option(help="Certificate to revoke (PEM).")] = None,
+    serial: Annotated[int | None, typer.Option(help="Or: serial number to revoke.")] = None,
+    reason: Annotated[str, typer.Option(help=f"One of: {REASON_CHOICES}.")] = "keyCompromise",
+    days: DaysCrlOpt = 7,
+) -> None:
+    """Revoke a certificate (e.g. a compromised key) and publish the new CRL."""
+    if (cert is None) == (serial is None):
+        raise ValueError("give exactly one of --cert or --serial")
+    target = _load_cert(cert).serial_number if cert else serial
+    assert target is not None  # noqa: S101 - checked above
+    try:
+        flag = x509.ReasonFlags(reason)
+    except ValueError as exc:
+        raise ValueError(f"--reason must be one of: {REASON_CHOICES}") from exc
+    registry = pki.CARegistry.load(pki.registry_path(ca_cert))
+    registry.revoke(target, flag)
+    record = registry.find(target)
+    who = f"{record.common_name} ({record.role})" if record else str(target)
+    typer.echo(f"Revoked {who}, serial {target}, reason {flag.value}")
+    _publish_crl(registry, ca_key, ca_cert, out, days)
+
+
+@ca_app.command("rotate")
+@_friendly_errors
+def ca_rotate(
+    ca_key: KeyOpt,
+    ca_cert: CertOpt,
+    old_cert: Annotated[Path, typer.Option(help="The certificate being replaced.")],
+    pubkey: Annotated[Path, typer.Option(help="The new public key (PEM).")],
+    out: Annotated[Path, typer.Option(help="Where to write the new certificate.")],
+    crl_out: Annotated[Path, typer.Option(help="Where to write the new CRL.")],
+    keep_old: Annotated[
+        bool, typer.Option(help="Let the old certificate run to expiry instead of revoking it.")
+    ] = False,
+    days: DaysCrlOpt = 7,
+) -> None:
+    """Rotate a key: new certificate with the same name and role, old one revoked."""
+    registry = pki.CARegistry.load(pki.registry_path(ca_cert))
+    old = _load_cert(old_cert)
+    new = pki.rotate_certificate(
+        registry,
         _load_signing_key(ca_key),
         _load_cert(ca_cert),
-        revoke or [],
-        crl_number=number,
-        validity=dt.timedelta(days=days),
+        old,
+        _load_public_signing_key(pubkey),
+        revoke_old=not keep_old,
     )
-    out.write_bytes(pki.crl_to_pem(crl))
-    typer.echo(f"Wrote CRL {out} ({len(revoke or [])} revoked, number {number})")
+    _write_new(out, pki.certificate_to_pem(new))
+    action = "kept until expiry" if keep_old else "revoked (superseded)"
+    typer.echo(f"Wrote new certificate {out} (serial {new.serial_number}); old one {action}")
+    _publish_crl(registry, ca_key, ca_cert, crl_out, days)
+
+
+@ca_app.command("list")
+@_friendly_errors
+def ca_list(ca_cert: CertOpt) -> None:
+    """Show the certificates this CA issued and whether they are revoked."""
+    registry = pki.CARegistry.load(pki.registry_path(ca_cert))
+    revoked = {r.serial: r for r in registry.revoked}
+    for rec in registry.issued:
+        status = f"REVOKED ({revoked[rec.serial].reason.value})" if rec.serial in revoked else "ok"
+        typer.echo(f"{rec.serial}  {rec.common_name:<30} {rec.role:<10} {rec.not_after}  {status}")
+    typer.echo(f"CRL number: {registry.crl_number}")
 
 
 # --- releases --------------------------------------------------------------------

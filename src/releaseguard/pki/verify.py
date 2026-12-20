@@ -25,6 +25,7 @@ from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 
 from releaseguard.pki.ca import get_role
+from releaseguard.pki.crl import revocation_reason
 from releaseguard.pki.roles import Role
 
 __all__ = ["ChainVerificationError", "VerifiedChain", "verify_chain"]
@@ -131,8 +132,10 @@ def _check_revocation(
             f"no valid, current CRL from '{_cn(issuer)}', cannot check revocation"
         )
     newest = max(usable, key=_crl_number)
-    if newest.get_revoked_certificate_by_serial_number(cert.serial_number) is not None:
-        raise ChainVerificationError(f"certificate '{_cn(cert)}' has been revoked")
+    entry = newest.get_revoked_certificate_by_serial_number(cert.serial_number)
+    if entry is not None:
+        reason = revocation_reason(entry).value
+        raise ChainVerificationError(f"certificate '{_cn(cert)}' has been revoked ({reason})")
 
 
 def verify_chain(

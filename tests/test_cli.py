@@ -118,14 +118,11 @@ def test_publisher_cannot_cosign(run, pki_files, tmp_path) -> None:
 
 
 def test_revoked_approver_fails(run, pki_files, tmp_path) -> None:
-    from releaseguard import pki
-
     (tmp_path / "app.zip").write_bytes(b"release bits")
     _sign_and_cosign(run)
-    serial = pki.load_certificate_pem((tmp_path / "bob.pem").read_bytes()).serial_number
     run(
-        "ca", "crl", "--ca-key", "inter.key", "--ca-cert", "inter.pem", "--out", "inter.crl",
-        "--revoke", serial, "--number", "2",
+        "ca", "revoke", "--ca-key", "inter.key", "--ca-cert", "inter.pem", "--cert", "bob.pem",
+        "--out", "inter.crl",
     )  # fmt: skip
     assert "revoked" in run("verify", "app.zip", *VERIFY, ok=False).output
 
@@ -163,3 +160,47 @@ def test_decrypt_tampered_writes_nothing(run, tmp_path) -> None:
     (tmp_path / "build.zip.enc").write_bytes(bytes(blob))
     run("decrypt", "build.zip.enc", "--key", "bob.enc.key", "--out", "out.zip", ok=False)
     assert not (tmp_path / "out.zip").exists()
+
+
+def test_rotate_and_list(run, pki_files, tmp_path) -> None:
+    run("keygen", "--out", "alice2.key")
+    run(
+        "ca", "rotate", "--ca-key", "inter.key", "--ca-cert", "inter.pem",
+        "--old-cert", "alice.pem", "--pubkey", "alice2.key.pub.pem", "--out", "alice2.pem",
+        "--crl-out", "inter.crl",
+    )  # fmt: skip
+    listing = run("ca", "list", "--ca-cert", "inter.pem").output
+    assert "REVOKED (superseded)" in listing
+    assert listing.count("Alice") == 2
+
+    (tmp_path / "app.zip").write_bytes(b"release bits")
+    # The old key is refused, the new one works.
+    run(
+        "sign", "app.zip", "--name", "demo-app", "--version", "1.0.0",
+        "--key", "alice.key", "--cert", "alice.pem", "--chain", "inter.pem",
+    )  # fmt: skip
+    refused = run(
+        "cosign", "app.zip", "--key", "bob.key", "--cert", "bob.pem", "--chain", "inter.pem",
+        *VERIFY, ok=False,
+    )  # fmt: skip
+    assert "superseded" in refused.output
+    for f in ("app.zip.manifest.json", "app.zip.sigs.json"):
+        (tmp_path / f).unlink()
+    run(
+        "sign", "app.zip", "--name", "demo-app", "--version", "1.0.0",
+        "--key", "alice2.key", "--cert", "alice2.pem", "--chain", "inter.pem",
+    )  # fmt: skip
+    run(
+        "cosign", "app.zip", "--key", "bob.key", "--cert", "bob.pem", "--chain", "inter.pem",
+        *VERIFY,
+    )  # fmt: skip
+    result = run("verify", "app.zip", *VERIFY)
+    assert "published by Alice" in result.output
+
+
+def test_revoke_needs_one_target(run, pki_files) -> None:
+    result = run(
+        "ca", "revoke", "--ca-key", "inter.key", "--ca-cert", "inter.pem", "--out", "x.crl",
+        ok=False,
+    )  # fmt: skip
+    assert "exactly one" in result.output
