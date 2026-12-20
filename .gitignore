@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Secrets and local state: never commit keys, keystores or databases
+*.pem
+*.key
+*.keystore
+*.p12
+*.db
+*.sqlite3
+.env
+keys/
+data/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
